@@ -26,6 +26,8 @@ class WarmIndexConfig(BaseModel, DBCaseConfig):
     `ef_search` is the candidate pool size and `rerank` how many pool candidates are re-scored with
     the residual code; 0 selects `rerank = max(ef, k)`, re-scoring the whole pool. Recall only reaches
     its ceiling when rerank covers the pool, so the sweep parameter is `ef_search` alone.
+    `build_profile` is WARM's insertion schedule. warm-python 0.7 made the faster `standard` profile the
+    default and costs about one recall point at every ef; `max-recall` builds the 0.6.x graph.
     """
 
     metric_type: MetricType | None = None
@@ -37,6 +39,7 @@ class WarmIndexConfig(BaseModel, DBCaseConfig):
     residual_bits: int = 8
     threads: int = 0
     residency: str = "heap"
+    build_profile: str = "max-recall"
 
     def parse_metric(self) -> str:
         if self.metric_type == MetricType.L2:
@@ -56,6 +59,7 @@ class WarmIndexConfig(BaseModel, DBCaseConfig):
             "code_bits": self.code_bits,
             "residual_bits": self.residual_bits,
             "threads": self.threads,
+            "build_profile": self.build_profile,
         }
 
     def load_param(self) -> dict:

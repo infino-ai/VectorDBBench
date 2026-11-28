@@ -20,6 +20,7 @@ def test_registry_and_param_mapping():
     assert cfg.index_param()["degree"] == 32
     assert cfg.index_param()["build_ef"] == 300
     assert cfg.index_param()["metric"] == "angular"
+    assert cfg.index_param()["build_profile"] == "max-recall"
     assert cfg.search_param() == {"ef": 150, "rerank": 0}
     assert cfg.load_param() == {}
     assert WarmIndexConfig(residency="mapped").load_param() == {"residency": "mapped"}

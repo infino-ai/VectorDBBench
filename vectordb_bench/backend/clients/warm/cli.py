@@ -51,6 +51,16 @@ class WarmTypedDict(CommonTypedDict):
         int,
         click.option("--threads", type=int, default=0, show_default=True, help="build threads (0 = one per core)"),
     ]
+    build_profile: Annotated[
+        str,
+        click.option(
+            "--build-profile",
+            type=click.Choice(["max-recall", "high", "balanced", "standard", "fast"]),
+            default="max-recall",
+            show_default=True,
+            help="WARM insertion schedule; max-recall is the slowest build and the highest recall (warm-python 0.7+)",
+        ),
+    ]
     residency: Annotated[
         str,
         click.option(
@@ -80,6 +90,7 @@ def Warm(**parameters: Unpack[WarmTypedDict]):
             residual_bits=int(parameters["residual_bits"]),
             threads=parameters["threads"],
             residency=parameters["residency"],
+            build_profile=parameters["build_profile"],
         ),
         **parameters,
     )
