@@ -36,6 +36,7 @@ class WarmIndexConfig(BaseModel, DBCaseConfig):
     code_bits: int = 4
     residual_bits: int = 8
     threads: int = 0
+    residency: str = "heap"
 
     def parse_metric(self) -> str:
         if self.metric_type == MetricType.L2:
@@ -56,6 +57,10 @@ class WarmIndexConfig(BaseModel, DBCaseConfig):
             "residual_bits": self.residual_bits,
             "threads": self.threads,
         }
+
+    def load_param(self) -> dict:
+        """Keyword arguments of `VectorIndex.load`; the heap default passes none (warm-python 0.6.x has no option)."""
+        return {} if self.residency == "heap" else {"residency": self.residency}
 
     def search_param(self) -> dict:
         return {"ef": self.ef_search, "rerank": self.rerank}

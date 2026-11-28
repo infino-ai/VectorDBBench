@@ -68,7 +68,7 @@ class Warm(VectorDB):
         index_path = self.root / INDEX_FILE
         if index_path.exists():
             self._index = self._new_index()
-            self._index.load(index_path)
+            self._index.load(index_path, **self.case_config.load_param())
             self._ids = np.load(self.root / IDS_FILE)
         self._k = None
         try:

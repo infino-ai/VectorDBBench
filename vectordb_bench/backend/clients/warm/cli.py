@@ -51,6 +51,16 @@ class WarmTypedDict(CommonTypedDict):
         int,
         click.option("--threads", type=int, default=0, show_default=True, help="build threads (0 = one per core)"),
     ]
+    residency: Annotated[
+        str,
+        click.option(
+            "--residency",
+            type=click.Choice(["heap", "mapped", "prefaulted"]),
+            default="heap",
+            show_default=True,
+            help="index residency per search process; mapped shares one read-only mapping (warm-python 0.7+)",
+        ),
+    ]
 
 
 @cli.command()
@@ -69,6 +79,7 @@ def Warm(**parameters: Unpack[WarmTypedDict]):
             code_bits=int(parameters["code_bits"]),
             residual_bits=int(parameters["residual_bits"]),
             threads=parameters["threads"],
+            residency=parameters["residency"],
         ),
         **parameters,
     )
