@@ -15,6 +15,14 @@ log = logging.getLogger(__name__)
 INDEX_NAME = "index"  # Vector Index Name
 
 
+
+def _np_dtype():
+    # The blob must match the index TYPE byte for byte. RediSearch skips a hash
+    # whose vector has the wrong length and reports nothing, so a FLOAT16 index
+    # fed float32 bytes stays empty and every query returns no rows.
+    t = os.environ.get("VDB_REDIS_VECTOR_TYPE", "FLOAT32")
+    return {"FLOAT16": np.float16, "FLOAT32": np.float32, "FLOAT64": np.float64}[t]
+
 class Redis(VectorDB):
     def __init__(
         self,
@@ -120,7 +128,7 @@ class Redis(VectorDB):
         try:
             with self.conn.pipeline(transaction=False) as pipe:
                 for i, embedding in enumerate(embeddings):
-                    ndarr_emb = np.array(embedding).astype(np.float32)
+                    ndarr_emb = np.array(embedding).astype(_np_dtype())
                     pipe.hset(
                         metadata[i],
                         mapping={
@@ -150,7 +158,7 @@ class Redis(VectorDB):
     ) -> list[int]:
         assert self.conn is not None
 
-        query_vector = np.array(query).astype(np.float32).tobytes()
+        query_vector = np.array(query).astype(_np_dtype()).tobytes()
         ef_runtime = self.case_config.search_param()["params"]["ef"]
         query_obj = (
             Query(f"*=>[KNN {k} @vector $vec EF_RUNTIME {ef_runtime} as score]")
