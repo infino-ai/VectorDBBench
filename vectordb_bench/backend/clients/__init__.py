@@ -78,6 +78,8 @@ class DB(Enum):
     Adbpg = "AnalyticDB for PostgreSQL"
     HouyiDB = "HouyiDB"
     Databend = "Databend"
+    Infino = "Infino"
+    InfinoCloud = "InfinoCloud"
 
     def supports_case_label(self, label: "CaseLabel") -> bool:
         from ..cases import CaseLabel
@@ -344,6 +346,16 @@ class DB(Enum):
 
             return HouyiDB
 
+        if self == DB.Infino:
+            from .infino.infino import Infino
+
+            return Infino
+
+        if self == DB.InfinoCloud:
+            from .infino_cloud.infino_cloud import InfinoCloud
+
+            return InfinoCloud
+
         msg = f"Unknown DB: {self.name}"
         raise ValueError(msg)
 
@@ -606,6 +618,16 @@ class DB(Enum):
             from .databend.config import DatabendConfig
 
             return DatabendConfig
+
+        if self == DB.Infino:
+            from .infino.config import InfinoConfig
+
+            return InfinoConfig
+
+        if self == DB.InfinoCloud:
+            from .infino_cloud.config import InfinoCloudConfig
+
+            return InfinoCloudConfig
 
         msg = f"Unknown DB: {self.name}"
         raise ValueError(msg)
@@ -873,6 +895,18 @@ class DB(Enum):
             from .databend.config import DatabendIndexConfig
 
             return DatabendIndexConfig
+
+        if self == DB.Infino:
+            from .infino.config import InfinoFTSConfig, InfinoIndexConfig
+
+            if index_type == IndexType.FTS:
+                return InfinoFTSConfig
+            return InfinoIndexConfig
+
+        if self == DB.InfinoCloud:
+            from .infino_cloud.config import InfinoCloudIndexConfig
+
+            return InfinoCloudIndexConfig
 
         # DB.Pinecone, DB.Redis
         return EmptyDBCaseConfig
