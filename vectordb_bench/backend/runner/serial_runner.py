@@ -217,7 +217,7 @@ class SerialSearchRunner:
         if len(test_data) != len(ground_truth):
             msg = f"Search query count {len(test_data)} does not match ground truth row count {len(ground_truth)}"
             raise ValueError(msg)
-        if self._use_fts_metrics:
+        if self._use_fts_metrics or self.filters.allows_short_groundtruth:
             return
 
         source_width = getattr(ground_truth, "width", None)
@@ -238,7 +238,19 @@ class SerialSearchRunner:
             return ground_truth.iter_rows()
         return iter(ground_truth)
 
-    def search(self, args: tuple[list, object]) -> tuple[float, ...]:
+    @staticmethod
+    def _recall_stats(recalls: list[float]) -> dict[str, float]:
+        return {
+            "recall_min": round(float(min(recalls)), 4),
+            **{f"recall_p{p}": round(float(np.percentile(recalls, p)), 4) for p in (1, 5, 10)},
+        }
+
+    def _scored_k(self, gt: list) -> int:
+        # Score against what the filter allows: a filter with 5 matching rows has at most 5 true
+        # neighbors, so K=100 would cap a perfect answer at 0.05.
+        return min(self.k, len(gt)) if self.filters.allows_short_groundtruth else self.k
+
+    def search(self, args: tuple[list, object]) -> tuple:
         log.info(f"{mp.current_process().name:14} start search the entire test_data to get recall and latency")
         test_data, ground_truth = args
         self._validate_ground_truth(test_data, ground_truth)
@@ -275,7 +287,7 @@ class SerialSearchRunner:
                         ndcgs.append(calc_ndcg_fts(self.k, gt, results))
                         mrrs.append(calc_mrr_fts(self.k, gt, results))
                     else:
-                        recall, ndcg, recall_at = calc_vector_metrics(self.k, gt, results)
+                        recall, ndcg, recall_at = calc_vector_metrics(self._scored_k(gt), gt, results)
                         recalls.append(recall)
                         ndcgs.append(ndcg)
                         for cutoff, value in recall_at.items():
@@ -295,6 +307,7 @@ class SerialSearchRunner:
         avg_latency = round(np.mean(latencies), 4)
         avg_recall = round(np.mean(recalls), 4)
         avg_ndcg = round(np.mean(ndcgs), 4)
+        recall_stats = self._recall_stats(recalls) if self.measure_recall and ground_truth is not None else {}
         cost = round(np.sum(latencies), 4)
         p99 = round(np.percentile(latencies, 99), 4)
         p95 = round(np.percentile(latencies, 95), 4)
@@ -312,7 +325,7 @@ class SerialSearchRunner:
                 f"p99={p99}, "
                 f"p95={p95}"
             )
-            return (avg_recall, avg_ndcg, avg_mrr, p99, p95)
+            return (avg_recall, avg_ndcg, avg_mrr, p99, p95, recall_stats)
 
         avg_recall_at = {cutoff: round(np.mean(values), 4) for cutoff, values in recall_at_samples.items()}
         log.info(
@@ -327,9 +340,9 @@ class SerialSearchRunner:
             f"p50={p50}, "
             f"recall_at={avg_recall_at}"
         )
-        return (avg_recall, avg_ndcg, p99, p95, p50, avg_recall_at)
+        return (avg_recall, avg_ndcg, p99, p95, p50, avg_recall_at, recall_stats)
 
-    def _run_in_subprocess(self) -> tuple[float, ...]:
+    def _run_in_subprocess(self) -> tuple:
         with concurrent.futures.ProcessPoolExecutor(max_workers=1) as executor:
             future = executor.submit(self.search, (self.test_data, self.ground_truth))
             return future.result()

@@ -1,5 +1,5 @@
 from chromadb.config import Settings
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 
 from ..api import DBCaseConfig, DBConfig, MetricType
 
@@ -7,12 +7,12 @@ from ..api import DBCaseConfig, DBConfig, MetricType
 class ChromaConfig(DBConfig):
     user: str | None = None
     password: SecretStr | None = None
-    host: str = "localhost"
+    host: SecretStr = Field("localhost", validate_default=True)
     port: int = 8000
 
     def to_dict(self) -> dict:
         config = {
-            "host": self.host,
+            "host": self.host.get_secret_value(),
             "port": self.port,
         }
         if self.password and self.user:

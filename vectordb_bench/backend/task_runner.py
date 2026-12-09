@@ -17,6 +17,7 @@ from .cases import Case, CaseLabel, StreamingPerformanceCase
 from .clients import DB, MetricType, api
 from .data_source import DatasetSource
 from .filter import FilterOp
+from .payload import FLOAT32_BYTES_PER_DIM
 from .runner import (
     ColdWarmSearchRunner,
     ConcurrentInsertRunner,
@@ -91,7 +92,13 @@ class CaseRunner(BaseModel):
             self.ca.with_scalar_labels,
             self.ca.is_multitenant,
             self._multitenant_routing_hash_key(),
+            # A range case's collection has an extra int column, so it cannot reuse a label case's load.
+            self._range_filter_field(),
         )
+
+    def _range_filter_field(self) -> str | None:
+        filters = self.ca.filters
+        return filters.int_field if filters.type == FilterOp.NumRange else None
 
     @classmethod
     def _hashable_value(cls, value: object) -> object:
@@ -221,12 +228,17 @@ class CaseRunner(BaseModel):
             collection_name = db_config_dict.pop("collection_name")
 
         extra_db_kwargs = {}
+        if self.config.db is DB.Warm:
+            extra_db_kwargs["dataset_identity"] = self.ca.dataset.data.model_dump(mode="json")
         if collection_name:
             extra_db_kwargs["collection_name"] = collection_name
         if self.ca.is_multitenant:
             extra_db_kwargs["multitenant_tenant_labels"] = self.ca.tenant_labels()
         if self.is_fts:
             extra_db_kwargs["fts_filter_enabled"] = self.ca.filters.type != FilterOp.NonFilter
+        if self._range_filter_field():
+            # Only clients that list NumRange get here; the others are skipped at assembly.
+            extra_db_kwargs["range_filter_field"] = self._range_filter_field()
         if self.config.db is DB.AWSOpenSearch:
             extra_db_kwargs["insert_batch_size"] = self.config.insert_batch_size
         collection_properties = self._collection_properties(log_selection=True)
@@ -251,6 +263,7 @@ class CaseRunner(BaseModel):
 
     def _pre_run(self, drop_old: bool = True):
         try:
+            self._validate_nq()
             self._validate_cloud_cold_latency_config(drop_old)
             requested_k = self.config.case_config.k or config.K_DEFAULT
             ground_truth_k = (
@@ -299,6 +312,15 @@ class CaseRunner(BaseModel):
         except ModuleNotFoundError as e:
             log.warning(f"pre run case error: please install client for db: {self.config.db}, error={e}")
             raise e from None
+
+    def _validate_nq(self) -> None:
+        if self.config.case_config.nq == 1:
+            return
+        if self.ca.label != CaseLabel.Performance or self.ca.is_multitenant:
+            raise ValueError("nq > 1 is only supported for single-tenant vector performance cases")
+        if not self.config.db.init_cls.supports_batch_search:
+            msg = f"{self.config.db.value} does not support nq > 1"
+            raise NotImplementedError(msg)
 
     def _validate_cloud_cold_latency_config(self, drop_old: bool) -> None:
         if getattr(self.ca, "label", None) != CaseLabel.CloudColdLatency:
@@ -356,6 +378,17 @@ class CaseRunner(BaseModel):
         else:
             log.info(f"Capacity case loading dataset reaches VectorDB's limit: max capacity = {count}")
             return Metric(max_load_count=count)
+
+    def _estimated_payload_bytes_per_query(self) -> int:
+        return self.ca.estimated_payload_bytes_per_query(
+            self.config.case_config.k,
+            vector_bytes_per_dim=getattr(self.config.db_case_config, "vector_bytes_per_dim", FLOAT32_BYTES_PER_DIM),
+        )
+
+    def _record_filter_metadata(self, m: Metric) -> None:
+        filter_metadata = getattr(self.ca, "filter_metadata", None)
+        if filter_metadata is not None:
+            m.additional_parameters["filter_metadata"] = dict(filter_metadata)
 
     def _run_perf_case(self, drop_old: bool = True) -> Metric:
         """run performance cases
@@ -417,6 +450,7 @@ class CaseRunner(BaseModel):
                         )
                         time.sleep(cooldown)
                     search_results = self._serial_search()
+                    *search_results, recall_stats = search_results
                     if self.is_fts:
                         m.recall, m.ndcg, m.mrr, m.serial_latency_p99, m.serial_latency_p95 = search_results
                     else:
@@ -428,6 +462,9 @@ class CaseRunner(BaseModel):
                             m.serial_latency_p50,
                             m.recall_at,
                         ) = search_results
+                    for name, value in recall_stats.items():
+                        setattr(m, name, value)
+            self._record_filter_metadata(m)
             gt_data = getattr(self.ca.dataset, "gt_data", None)
             if gt_data is not None and hasattr(gt_data, "path"):
                 m.additional_parameters["ground_truth"] = {
@@ -437,9 +474,7 @@ class CaseRunner(BaseModel):
                 }
             if hasattr(self.ca, "payload_profile"):
                 m.payload_profile = self.ca.payload_profile.value
-                m.payload_estimated_bytes_per_query = self.ca.estimated_payload_bytes_per_query(
-                    self.config.case_config.k
-                )
+                m.payload_estimated_bytes_per_query = self._estimated_payload_bytes_per_query()
         except Exception as e:
             log.warning(f"Failed to run performance case, reason = {e}")
             traceback.print_exc()
@@ -550,7 +585,7 @@ class CaseRunner(BaseModel):
                 "cold_latency": self.cold_warm_search_runner.run(),
             }
             m.payload_profile = self.ca.payload_profile.value
-            m.payload_estimated_bytes_per_query = self.ca.estimated_payload_bytes_per_query(self.config.case_config.k)
+            m.payload_estimated_bytes_per_query = self._estimated_payload_bytes_per_query()
         except Exception as e:
             log.warning(f"Failed to run cloud cold latency case, reason = {e}")
             traceback.print_exc()
@@ -587,13 +622,13 @@ class CaseRunner(BaseModel):
         finally:
             runner = None
 
-    def _serial_search(self) -> tuple[float, ...]:
+    def _serial_search(self) -> tuple:
         """Performance serial tests, search the entire test data once,
         calculate the recall, serial_latency_p99, serial_latency_p95
 
         Returns:
-            tuple[float, ...]: vector cases return recall, ndcg, p99, p95, p50, recall_at;
-                FTS cases return recall, p99, p95, p50.
+            tuple: vector cases return recall, ndcg, latency percentiles, recall_at and recall stats;
+                FTS cases return recall, ndcg, mrr, latency percentiles and recall stats.
         """
         try:
             if self.serial_search_runner is None:
@@ -602,7 +637,7 @@ class CaseRunner(BaseModel):
                         "Skipping FTS serial recall: %s",
                         getattr(self.ca.dataset, "recall_skip_reason", "unknown"),
                     )
-                    return (0.0, 0.0, 0.0, 0.0, 0.0)
+                    return (0.0, 0.0, 0.0, 0.0, 0.0, {})
                 msg = "serial search runner is not initialized"
                 raise RuntimeError(msg)  # noqa: TRY301
             results, _ = self.serial_search_runner.run()
@@ -695,6 +730,7 @@ class CaseRunner(BaseModel):
                 payload_profile=self.ca.payload_profile,
                 tenant_labels=tenant_labels,
                 workload_kind=WorkloadKind.VECTOR,
+                nq=self.config.case_config.nq,
             )
 
     def _init_fts_search_runner(self):

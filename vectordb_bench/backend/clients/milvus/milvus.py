@@ -6,13 +6,14 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from typing import Any
 
+import numpy as np
 from pymilvus import DataType, Function, FunctionType, MilvusClient, MilvusException
 
 from vectordb_bench.backend.filter import Filter, FilterOp
 from vectordb_bench.backend.payload import PayloadProfile
 
 from ..api import VectorDB
-from .config import MilvusFtsConfig, MilvusIndexConfig
+from .config import MilvusFtsConfig, MilvusIndexConfig, VectorDataType
 
 log = logging.getLogger(__name__)
 
@@ -21,12 +22,30 @@ MILVUS_FORCE_MERGE_MAX_ATTEMPTS = 10
 MILVUS_FORCE_MERGE_RETRY_INTERVAL_SECONDS = 30
 
 
+def _float32_to_bf16_bytes(vectors: Iterable[list[float]]) -> list[bytes]:
+    """Convert float32 vectors to round-to-nearest-even BF16 byte strings."""
+    # pymilvus accepts raw BF16 bytes; keep this tested bit encoding to avoid an ml_dtypes dependency.
+    bits = np.asarray(vectors, dtype="<f4").view("<u4")
+    rounding_bias = np.uint32(0x7FFF) + ((bits >> np.uint32(16)) & np.uint32(1))
+    bf16 = ((bits + rounding_bias) >> np.uint32(16)).astype("<u2")
+
+    # Preserve NaNs; plain rounding can turn them into infinity or a signed zero.
+    nan_mask = (bits & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    bf16[nan_mask] = ((bits[nan_mask] >> np.uint32(16)) | np.uint32(0x40)).astype("<u2")
+    return [row.tobytes() for row in bf16]
+
+
 class Milvus(VectorDB):
+    supports_batch_search = True
     supported_filter_types: list[FilterOp] = [
         FilterOp.NonFilter,
         FilterOp.NumGE,
         FilterOp.StrEqual,
+        FilterOp.NumRange,
     ]
+    _use_bf16: bool = False
+    # INT64 column for int-range filters from a generated filtered fixture; set from range_filter_field.
+    _range_filter_field: str | None = None
 
     @classmethod
     def supports_full_text_search(cls) -> bool:
@@ -60,6 +79,7 @@ class Milvus(VectorDB):
         self._scalar_labels_index_name = "labels_idx"
         self._is_fts = isinstance(self.case_config, MilvusFtsConfig)
         self._fts_filter_enabled = bool(kwargs.get("fts_filter_enabled", self._is_fts))
+        self._range_filter_field = kwargs.get("range_filter_field")
 
         if self._is_fts:
             self._primary_field = "doc_id"
@@ -87,6 +107,9 @@ class Milvus(VectorDB):
             self._multitenant_partition_key_field = "labels"
             if self.with_scalar_labels:
                 self._scalar_payload_label_field = "scalar_label"
+        self._check_range_filter_field()
+
+        self._use_bf16 = getattr(self.case_config, "vector_data_type", None) == VectorDataType.BFLOAT16
 
         client = MilvusClient(
             uri=self.db_config.get("uri"),
@@ -133,7 +156,13 @@ class Milvus(VectorDB):
             else:
                 schema.add_field(self._primary_field, DataType.INT64, is_primary=True)
                 schema.add_field(self._scalar_id_field, DataType.INT64)
-                schema.add_field(self._vector_field, DataType.FLOAT_VECTOR, dim=dim)
+                if self._range_filter_field:
+                    schema.add_field(self._range_filter_field, DataType.INT64)
+                schema.add_field(
+                    self._vector_field,
+                    DataType.BFLOAT16_VECTOR if self._use_bf16 else DataType.FLOAT_VECTOR,
+                    dim=dim,
+                )
 
                 if self.multitenant_tenant_labels:
                     schema.add_field(
@@ -175,17 +204,56 @@ class Milvus(VectorDB):
                 self.collection_name,
                 replica_number=self.db_config.get("replica_number", 1),
             )
-        elif collection_properties:
-            actual_properties = client.describe_collection(self.collection_name).get("properties") or {}
-            if any(actual_properties.get(key) != value for key, value in collection_properties.items()):
-                client.close()
-                msg = (
-                    f"{self.name} collection {self.collection_name} has incompatible collection properties: "
-                    f"expected {collection_properties}, got {actual_properties}. Drop and recreate the collection."
-                )
-                raise ValueError(msg)
+        else:
+            self._validate_existing_collection(client, dim, collection_properties)
 
         client.close()
+
+    def _validate_existing_collection(self, client: MilvusClient, dim: int, collection_properties: dict) -> None:
+        desc = client.describe_collection(self.collection_name)
+        actual_properties = desc.get("properties") or {}
+        if any(actual_properties.get(key) != value for key, value in collection_properties.items()):
+            client.close()
+            msg = (
+                f"{self.name} collection {self.collection_name} has incompatible collection properties: "
+                f"expected {collection_properties}, got {actual_properties}. Drop and recreate the collection."
+            )
+            raise ValueError(msg)
+        if self._is_fts:
+            return
+
+        expected_type = DataType.BFLOAT16_VECTOR if self._use_bf16 else DataType.FLOAT_VECTOR
+        fields_by_name = {self._field_property(field, "name"): field for field in desc.get("fields", [])}
+        vector_field = fields_by_name.get(self._vector_field)
+        if vector_field is None:
+            problem = f"has no vector field '{self._vector_field}'"
+        else:
+            actual_type = DataType(self._field_property(vector_field, "type"))
+            actual_dim = self._field_property(vector_field, "dim")
+            if actual_type == expected_type and actual_dim == dim:
+                return
+            problem = (
+                f"has incompatible vector field '{self._vector_field}': "
+                f"expected {expected_type.name} (dim={dim}), got {actual_type.name} (dim={actual_dim})"
+            )
+        client.close()
+        msg = f"{self.name} collection {self.collection_name} {problem}. Drop and recreate the collection."
+        raise ValueError(msg)
+
+    def _check_range_filter_field(self) -> None:
+        if not self._range_filter_field or self._is_fts:
+            return
+        reserved = {
+            self._primary_field,
+            self._scalar_id_field,
+            self._vector_field,
+            self._scalar_label_field,
+            self._scalar_payload_label_field,
+            self._multitenant_partition_key_field,
+        }
+        if self._range_filter_field in reserved:
+            msg = f"range filter field {self._range_filter_field!r} clashes with a Milvus field ({sorted(reserved)})"
+            raise ValueError(msg)
 
     def _build_index_params(self):
         index_params = MilvusClient.prepare_index_params()
@@ -216,6 +284,13 @@ class Milvus(VectorDB):
             index_name=self._sort_index_name,
             index_type="STL_SORT",
         )
+        if self._range_filter_field:
+            # Same index as the id field gets for NumGE, so range and NumGE cases compare fairly.
+            index_params.add_index(
+                field_name=self._range_filter_field,
+                index_name=f"{self._range_filter_field}_sort_idx",
+                index_type="STL_SORT",
+            )
         if self._is_fts and self._fts_filter_enabled:
             index_params.add_index(
                 field_name=self._filter_id_field,
@@ -340,10 +415,14 @@ class Milvus(VectorDB):
             message = "force merge max_attempts must be greater than zero"
             raise ValueError(message)
 
+        target_size_mb = getattr(self.case_config, "force_merge_target_size_mb", None)
+        if target_size_mb is None:
+            target_size_mb = MILVUS_FORCE_MERGE_TARGET_SIZE_MB
+
         for attempt in range(1, max_attempts + 1):
             self._wait_for_compaction_ready()
             expected_source_ids = self._force_merge_source_segment_ids()
-            compaction_id = self.client.compact(self.collection_name, target_size=MILVUS_FORCE_MERGE_TARGET_SIZE_MB)
+            compaction_id = self.client.compact(self.collection_name, target_size=target_size_mb)
             if compaction_id <= 0:
                 failure_detail = f"generated no plan for snapshot {sorted(expected_source_ids)}"
             else:
@@ -360,7 +439,10 @@ class Milvus(VectorDB):
                 message = f"{self.name} force merge failed after {max_attempts} attempts; {failure_detail}"
                 raise RuntimeError(message)
 
-            log.info(f"{self.name} force merge attempt {attempt}/{max_attempts} {failure_detail}; retrying...")
+            log.info(
+                f"{self.name} force merge attempt {attempt}/{max_attempts} "
+                f"(target_size={target_size_mb}MB) {failure_detail}; retrying..."
+            )
             time.sleep(MILVUS_FORCE_MERGE_RETRY_INTERVAL_SECONDS)
 
     def _optimize(self):
@@ -376,8 +458,11 @@ class Milvus(VectorDB):
                     compaction_id = self.client.compact(self.collection_name)
                     if compaction_id > 0:
                         self._wait_for_compaction(compaction_id)
-                    self._force_merge()
-                    log.info(f"{self.name} force merge compaction completed.")
+                    if getattr(self.case_config, "force_merge_enabled", True):
+                        self._force_merge()
+                        log.info(f"{self.name} force merge compaction completed.")
+                    else:
+                        log.info(f"{self.name} force merge compaction disabled; skipping.")
                 except Exception as e:
                     log.warning(f"{self.name} compact or list segments error: {e}")
                     if getattr(getattr(e, "code", None), "name", None) == "PERMISSION_DENIED":
@@ -418,17 +503,20 @@ class Milvus(VectorDB):
         assert self.client is not None
         assert len(embeddings) == len(metadata)
 
+        vectors = _float32_to_bf16_bytes(embeddings) if self._use_bf16 else embeddings
         rows = []
         for i in range(len(embeddings)):
             row = {
                 self._primary_field: metadata[i],
                 self._scalar_id_field: metadata[i],
-                self._vector_field: embeddings[i],
+                self._vector_field: vectors[i],
             }
             if tenant_labels_data is not None:
                 row[self._multitenant_partition_key_field] = tenant_labels_data[i]
             if self.with_scalar_labels:
                 row[self._scalar_payload_label_field] = labels_data[i]
+            if self._range_filter_field:
+                row[self._range_filter_field] = kwargs["int_data"][self._range_filter_field][i]
             rows.append(row)
 
         try:
@@ -499,6 +587,11 @@ class Milvus(VectorDB):
             self.expr = f"{self._scalar_id_field} >= {filters.int_value}"
         elif filters.type == FilterOp.StrEqual:
             self.expr = f"{self._scalar_payload_label_field} == '{filters.label_value}'"
+        elif filters.type == FilterOp.NumRange:
+            if filters.int_field != self._range_filter_field:
+                msg = f"Milvus collection has no range field {filters.int_field!r}; create it with range_filter_field"
+                raise ValueError(msg)
+            self.expr = f"{filters.int_field} >= {filters.low} and {filters.int_field} < {filters.high_exclusive}"
         else:
             msg = f"Not support Filter for Milvus - {filters}"
             raise ValueError(msg)
@@ -532,6 +625,15 @@ class Milvus(VectorDB):
         tenant: str | None = None,
     ) -> list[int]:
         """Perform a search on a query embedding and return results."""
+        return self.search_embeddings([query], k, payload_profile=payload_profile, tenant=tenant)[0]
+
+    def search_embeddings(
+        self,
+        queries: list[list[float]],
+        k: int = 100,
+        payload_profile: PayloadProfile = PayloadProfile.IDS_ONLY,
+        tenant: str | None = None,
+    ) -> list[list[int]]:
         assert self.client is not None
 
         output_fields = None
@@ -546,9 +648,10 @@ class Milvus(VectorDB):
             tenant_expr = f"{tenant_field} == '{tenant}'"
             expr = tenant_expr if not expr else f"({expr}) and ({tenant_expr})"
 
+        search_data = _float32_to_bf16_bytes(queries) if self._use_bf16 else queries
         search_kwargs = {
             "collection_name": self.collection_name,
-            "data": [query],
+            "data": search_data,
             "anns_field": self._vector_field,
             "search_params": self.case_config.search_param(),
             "limit": k,
@@ -556,8 +659,10 @@ class Milvus(VectorDB):
             "output_fields": output_fields,
         }
         res = self.client.search(**search_kwargs)
+        if len(res) != len(queries):
+            raise RuntimeError("Milvus batch search returned an incomplete response")
 
-        return [result[self._primary_field] for result in res[0]]
+        return [[result[self._primary_field] for result in hits] for hits in res]
 
     def search_documents(
         self,

@@ -22,6 +22,7 @@ from ..backend.cases import FTS_FILTER_RATES, PerformanceCase, type2case
 from ..backend.clients import DB
 from ..backend.clients.api import IndexType, MetricType
 from ..backend.dataset import REGISTERED_DATASETS, DatasetWithSizeType, FtsDatasetWithSizeType
+from ..backend.filtered_dataset.case_config import custom_case_config as fixture_custom_case_config
 from ..backend.payload import PayloadProfile
 from ..interface import benchmark_runner
 from ..models import (
@@ -190,7 +191,13 @@ def parse_task_stages(
 
 
 def check_custom_case_parameters(ctx: any, param: any, value: any):  # noqa: ARG001
-    if ctx.params.get("case_type") == "PerformanceCustomDataset" and value is None:
+    # The fixture options are eager, so they are already parsed here; a fixture supplies the dataset settings.
+    if (
+        ctx.params.get("case_type") == "PerformanceCustomDataset"
+        and value is None
+        and not ctx.params.get("fixture_dir")
+        and not ctx.params.get("fixture_case")
+    ):
         raise click.BadParameter(
             """ Custom case parameters
 --custom-case-name
@@ -211,9 +218,29 @@ def _get_performance_case_config(parameters: dict) -> dict:
     return {"dataset_name": dataset_name}
 
 
-def get_custom_case_config(parameters: dict) -> dict:
+def _get_fixture_case_config(parameters: dict) -> dict:
+    if parameters["case_type"] != "PerformanceCustomDataset":
+        msg = "--fixture-dir and --fixture-case need --case-type PerformanceCustomDataset"
+        raise click.UsageError(msg)
+    if not parameters.get("fixture_dir") or not parameters.get("fixture_case"):
+        msg = "--fixture-dir and --fixture-case must be given together"
+        raise click.UsageError(msg)
+    try:
+        return fixture_custom_case_config(
+            parameters["fixture_dir"],
+            parameters["fixture_case"],
+            load_timeout=parameters["custom_case_load_timeout"],
+            optimize_timeout=parameters["custom_case_optimize_timeout"],
+        )
+    except (FileNotFoundError, ValueError) as e:
+        raise click.UsageError(str(e)) from e
+
+
+def get_custom_case_config(parameters: dict) -> dict:  # noqa: PLR0912
     if parameters["case_type"] == "Performance":
         return _get_performance_case_config(parameters)
+    if parameters.get("fixture_dir") or parameters.get("fixture_case"):
+        return _get_fixture_case_config(parameters)
     custom_case_config = {}
     dataset_with_size_type = parameters["dataset_with_size_type"] or DEFAULT_DATASET_WITH_SIZE_TYPE
     if parameters["case_type"] == "PerformanceCustomDataset":
@@ -311,6 +338,7 @@ def copy_fts_compatible_db_case_fields(source: DBCaseConfig, target: DBCaseConfi
         "refresh_interval",
         "use_force_merge",
         "force_merge_enabled",
+        "force_merge_target_size_mb",
         "disable_backpressure",
         "level",
     )
@@ -506,6 +534,16 @@ class CommonTypedDict(TypedDict):
             help="Number of nearest neighbors. LAION 100M selects tiered GT automatically up to 1,000,000.",
         ),
     ]
+    nq: Annotated[
+        int,
+        click.option(
+            "--nq",
+            type=click.IntRange(min=1),
+            default=1,
+            show_default=True,
+            help="Query vectors per concurrent search request; serial latency and recall always use nq=1.",
+        ),
+    ]
     concurrency_duration: Annotated[
         int,
         click.option(
@@ -690,6 +728,28 @@ class CommonTypedDict(TypedDict):
             show_default=True,
         ),
     ]
+    fixture_dir: Annotated[
+        str | None,
+        click.option(
+            "--fixture-dir",
+            type=str,
+            default=None,
+            is_eager=True,
+            help="PerformanceCustomDataset: run a case of the fixture in this directory (written by "
+            "`python -m vectordb_bench.backend.filtered_dataset`) instead of the --custom-dataset-* settings",
+        ),
+    ]
+    fixture_case: Annotated[
+        str | None,
+        click.option(
+            "--fixture-case",
+            type=str,
+            default=None,
+            is_eager=True,
+            help="PerformanceCustomDataset with --fixture-dir: case_id from the fixture's manifest.json, "
+            "e.g. 00_label_equal_0.01",
+        ),
+    ]
     payload_profile: Annotated[
         str,
         click.option(
@@ -817,11 +877,138 @@ class CommonTypedDict(TypedDict):
     ]
 
 
+class SVSBaseTypedDict(TypedDict):
+    graph_degree: Annotated[
+        int | None,
+        click.option(
+            "--graph_degree",
+            type=int,
+            help="Vamana graph degree (R parameter); valid range 16-256, default 64",
+        ),
+    ]
+    alpha: Annotated[
+        int | None,
+        click.option(
+            "--alpha",
+            type=int,
+            help="Pruning alpha, encoded as alpha*100 (e.g. 120 = 1.2); "
+            "-1 = SVS library default; valid range -1 or 0-200",
+        ),
+    ]
+    compression_type: Annotated[
+        int | None,
+        click.option(
+            "--compression_type",
+            type=int,
+            help="Internal vector compression: 0=none, 1=leanvec, 2=lvq; default 0",
+        ),
+    ]
+    compression_primary: Annotated[
+        int | None,
+        click.option(
+            "--compression_primary",
+            type=int,
+            help="Primary quantization width: 4=UINT4, -4=INT4, 8=UINT8, -8=INT8",
+        ),
+    ]
+    compression_secondary: Annotated[
+        int | None,
+        click.option(
+            "--compression_secondary",
+            type=int,
+            help="LeanVec secondary quantization / LVQ residual width: "
+            "4=UINT4, -4=INT4, 8=UINT8, -8=INT8, 0=no residual (LVQ only)",
+        ),
+    ]
+    build_window_size: Annotated[
+        int | None,
+        click.option(
+            "--build_window_size",
+            type=int,
+            help="Build-time search window size; -1 = 2 * graph_degree (default)",
+        ),
+    ]
+    search_window_size: Annotated[
+        int | None,
+        click.option(
+            "--search_window_size",
+            type=int,
+            help="Query-time search window size, applied via the svs.search_window_size session "
+            "setting (not forwarded to index build); valid range 10-10000, default 100 "
+            "(no -1-means-default sentinel here, unlike build_window_size)",
+            is_eager=True,
+        ),
+    ]
+    use_search_history: Annotated[
+        bool | None,
+        click.option(
+            "--use-search-history/--skip-use-search-history",
+            type=bool,
+            default=None,
+            help="Maintain visited-node history during search; default true",
+            show_default=True,
+        ),
+    ]
+    leanvec_dims: Annotated[
+        int | None,
+        click.option(
+            "--leanvec_dims",
+            type=int,
+            help="LeanVec reduced dimensions; -1 = dimensions/2 (default); "
+            "ignored unless compression_type=1 (leanvec)",
+            is_eager=True,
+        ),
+    ]
+    maintenance_work_mem: Annotated[
+        str | None,
+        click.option(
+            "--maintenance-work-mem",
+            type=str,
+            help="Sets the maximum memory to be used for maintenance operations (index creation). "
+            "Can be entered as string with unit like '64GB' or as an integer number of KB."
+            "This will set the parameters: max_parallel_maintenance_workers,"
+            " max_parallel_workers & table(parallel_workers)",
+            required=False,
+        ),
+    ]
+    max_parallel_workers: Annotated[
+        int | None,
+        click.option(
+            "--max-parallel-workers",
+            type=int,
+            help="Sets the maximum number of parallel processes per maintenance operation (index creation)",
+            required=False,
+        ),
+    ]
+    normalize_cosine: Annotated[
+        bool,
+        click.option(
+            "--normalize-cosine/--skip-normalize-cosine",
+            type=bool,
+            default=False,
+            help="Normalize vectors before insert/search when dataset metric is COSINE",
+            show_default=True,
+        ),
+    ]
+
+
 class HNSWBaseTypedDict(TypedDict):
     m: Annotated[int | None, click.option("--m", type=int, help="hnsw m")]
     ef_construction: Annotated[
         int | None,
         click.option("--ef-construction", type=int, help="hnsw ef-construction"),
+    ]
+
+
+class AutoIndexLevelTypedDict(TypedDict):
+    level: Annotated[
+        int | None,
+        click.option(
+            "--level",
+            type=click.IntRange(1, 10),
+            default=None,
+            help="AutoIndex search level (1-10).",
+        ),
     ]
 
 
@@ -995,6 +1182,7 @@ def run(
             case_id=CaseType[parameters["case_type"]],
             payload_profile=get_case_payload_profile(parameters),
             k=parameters["k"],
+            nq=parameters.get("nq", 1),
             concurrency_search_config=ConcurrencySearchConfig(
                 concurrency_duration=parameters["concurrency_duration"],
                 num_concurrency=[int(s) for s in parameters["num_concurrency"]],
