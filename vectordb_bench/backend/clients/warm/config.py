@@ -32,6 +32,8 @@ class WarmIndexConfig(BaseModel, DBCaseConfig):
     `residency` is how each search process holds the saved index: `heap` loads a private copy, `mapped`
     shares one read-only mapping across processes. It is not part of the build, so it stays out of
     `index_param` and a saved index can be reused under either.
+    `fit_from_disk` keeps the float32 matrix `fit` reads in a file beside the chunks, so the kernel can
+    page it instead of holding it in memory beside fit's own working copy. The index is unchanged.
     """
 
     metric_type: MetricType | None = None
@@ -44,6 +46,7 @@ class WarmIndexConfig(BaseModel, DBCaseConfig):
     threads: NonNegativeInt = 0
     build_profile: Literal["max-recall", "high", "balanced", "standard", "fast"] = "max-recall"
     residency: Literal["heap", "mapped", "prefaulted"] = "heap"
+    fit_from_disk: bool = False
 
     def parse_metric(self) -> str:
         if self.metric_type == MetricType.L2:

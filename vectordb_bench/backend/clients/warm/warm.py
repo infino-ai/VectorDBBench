@@ -174,7 +174,11 @@ class Warm(VectorDB):
         destination = np.empty_like(order)
         destination[order] = np.arange(total_rows)
         del ids, order
-        matrix = np.empty((total_rows, self.dim), dtype=np.float32)
+        fit_path = chunk_dir / "fit_matrix.npy"
+        if self.case_config.fit_from_disk:
+            matrix = np.lib.format.open_memmap(fit_path, mode="w+", dtype=np.float32, shape=(total_rows, self.dim))
+        else:
+            matrix = np.empty((total_rows, self.dim), dtype=np.float32)
         row = 0
         for name, count in zip(names, counts, strict=True):
             part = np.load(chunk_dir / f"{name}.vec.npy", mmap_mode="r", allow_pickle=False)
@@ -185,8 +189,11 @@ class Warm(VectorDB):
             row += count
 
         index = self._new_index()
+        if self.case_config.fit_from_disk:
+            matrix.flush()
         index.fit(matrix)
         del matrix
+        fit_path.unlink(missing_ok=True)
         index.save(self.root / INDEX_FILE)
         np.save(self.root / IDS_FILE, sorted_ids)
         # Publish readiness only after both files are complete; interrupted builds fail closed.

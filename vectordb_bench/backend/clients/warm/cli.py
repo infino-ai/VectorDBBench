@@ -61,6 +61,15 @@ class WarmTypedDict(CommonTypedDict):
             help="WARM insertion schedule; max-recall is the slowest build and the highest recall (warm-python 0.7+)",
         ),
     ]
+    fit_from_disk: Annotated[
+        bool,
+        click.option(
+            "--fit-from-disk/--no-fit-from-disk",
+            default=False,
+            show_default=True,
+            help="hold the build matrix in a file next to the index instead of in memory",
+        ),
+    ]
     residency: Annotated[
         str,
         click.option(
@@ -91,6 +100,7 @@ def Warm(**parameters: Unpack[WarmTypedDict]):
             threads=parameters["threads"],
             build_profile=parameters["build_profile"],
             residency=parameters["residency"],
+            fit_from_disk=parameters["fit_from_disk"],
         ),
         **parameters,
     )
