@@ -111,7 +111,7 @@ class Warm(VectorDB):
         try:
             if self._read_manifest()["built"]:
                 self._index = self._new_index()
-                self._index.load(self.root / INDEX_FILE)
+                self._index.load(self.root / INDEX_FILE, **self.case_config.load_param())
                 self._ids = np.load(self.root / IDS_FILE, allow_pickle=False)
             self._k = None
             yield

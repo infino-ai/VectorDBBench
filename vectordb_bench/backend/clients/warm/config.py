@@ -27,6 +27,11 @@ class WarmIndexConfig(BaseModel, DBCaseConfig):
     `ef_search` is the candidate pool size and `rerank` how many pool candidates are re-scored with
     the residual code; 0 selects `rerank = max(ef, k)`, re-scoring the whole pool. Recall only reaches
     its ceiling when rerank covers the pool, so the sweep parameter is `ef_search` alone.
+    `build_profile` is WARM's insertion schedule. warm-python 0.7 made the faster `standard` profile the
+    default and costs about one recall point at every ef; `max-recall` builds the 0.6.x graph.
+    `residency` is how each search process holds the saved index: `heap` loads a private copy, `mapped`
+    shares one read-only mapping across processes. It is not part of the build, so it stays out of
+    `index_param` and a saved index can be reused under either.
     """
 
     metric_type: MetricType | None = None
@@ -37,6 +42,8 @@ class WarmIndexConfig(BaseModel, DBCaseConfig):
     code_bits: Literal[4, 8] = 4
     residual_bits: Literal[0, 4, 8] = 8
     threads: NonNegativeInt = 0
+    build_profile: Literal["max-recall", "high", "balanced", "standard", "fast"] = "max-recall"
+    residency: Literal["heap", "mapped", "prefaulted"] = "heap"
 
     def parse_metric(self) -> str:
         if self.metric_type == MetricType.L2:
@@ -56,7 +63,12 @@ class WarmIndexConfig(BaseModel, DBCaseConfig):
             "code_bits": self.code_bits,
             "residual_bits": self.residual_bits,
             "threads": self.threads,
+            "build_profile": self.build_profile,
         }
+
+    def load_param(self) -> dict:
+        """Keyword arguments of `VectorIndex.load`; heap passes none, as warm-python 0.6 takes no option."""
+        return {} if self.residency == "heap" else {"residency": self.residency}
 
     def search_param(self) -> dict:
         return {"ef": self.ef_search, "rerank": self.rerank}
