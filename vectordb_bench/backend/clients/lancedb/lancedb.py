@@ -2,6 +2,8 @@
 
 import logging
 import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import lancedb
@@ -22,6 +24,22 @@ log = logging.getLogger(__name__)
 # Example: dim=768, rows=170000 -> ~498 MB per fragment.
 LANCEDB_BATCH_SIZE = int(os.environ.get("LANCEDB_BATCH_SIZE", "5000"))
 
+# Opt-in thread-pool search mode. With LANCEDB_THREADED=1 the concurrency
+# ladder runs in one process (ThreadedSearchRunner) over one shared connection
+# and table, instead of one process per client that each open their own copy
+# of the index. Every client request is served by a bounded pool of
+# LANCEDB_THREADED_WORKERS search threads (default 32), so the number of
+# threads inside LanceDB stays fixed while the client count grows. The mode
+# is meant for a free-threaded Python build (python3.15t); with the GIL on,
+# the Python half of each query is serialized.
+_THREADED_ENV = "LANCEDB_THREADED"
+_WORKERS_ENV = "LANCEDB_THREADED_WORKERS"
+_DEFAULT_WORKERS = 32
+
+
+def _threaded_enabled() -> bool:
+    return os.environ.get(_THREADED_ENV, "").strip().lower() not in ("", "0", "false", "no")
+
 
 class LanceDB(VectorDB):
     supported_filter_types: list[FilterOp] = [
@@ -35,6 +53,10 @@ class LanceDB(VectorDB):
     # threads can share one connection. Set to True to let ConcurrentInsertRunner
     # use max_workers > 1 for parallel data loading.
     thread_safe: bool = True
+
+    # Selects ThreadedSearchRunner for the concurrency ladder. Off by default;
+    # __init__ turns it on when LANCEDB_THREADED is set.
+    in_process_concurrency: bool = False
 
     def __init__(
         self,
@@ -63,6 +85,10 @@ class LanceDB(VectorDB):
         # cache search params to avoid repeated calls
         self.search_config = db_case_config.search_param()
         log.info(f"LanceDB search config: {self.search_config}")
+
+        self.in_process_concurrency = _threaded_enabled()
+        self.search_workers = int(os.environ.get(_WORKERS_ENV, _DEFAULT_WORKERS))
+        self._pool = None
 
         connect_kwargs = {}
         if self.storage_options:
@@ -106,9 +132,23 @@ class LanceDB(VectorDB):
             connect_kwargs["storage_options"] = self.storage_options
         self.db = lancedb.connect(self.uri, **connect_kwargs)
         self.table = self.db.open_table(self.table_name)
-        yield
-        self.db = None
-        self.table = None
+        if self.in_process_concurrency:
+            gil = getattr(sys, "_is_gil_enabled", lambda: True)()
+            log.info(
+                f"LanceDB thread-pool mode: {self.search_workers} search threads over one shared table, "
+                f"GIL enabled: {gil}"
+            )
+            if gil:
+                log.warning("LanceDB thread-pool mode is meant for a free-threaded Python (python3.15t)")
+            self._pool = ThreadPoolExecutor(max_workers=self.search_workers, thread_name_prefix="lancedb-search")
+        try:
+            yield
+        finally:
+            if self._pool is not None:
+                self._pool.shutdown(wait=True)
+                self._pool = None
+            self.db = None
+            self.table = None
 
     def __deepcopy__(self, memo: dict) -> "LanceDB":
         """Custom deepcopy: skip live connection/table handles.
@@ -124,7 +164,7 @@ class LanceDB(VectorDB):
         from copy import deepcopy as _dc
 
         for k, v in self.__dict__.items():
-            if k in ("db", "table"):
+            if k in ("db", "table", "_pool"):
                 new_obj.__dict__[k] = None
             else:
                 new_obj.__dict__[k] = _dc(v, memo)
@@ -207,6 +247,11 @@ class LanceDB(VectorDB):
         **kwargs,
     ) -> list[int]:
         assert self.table is not None, "Please call self.init() before"
+        if self._pool is not None:
+            return self._pool.submit(self._search, query, k).result()
+        return self._search(query, k)
+
+    def _search(self, query: list[float], k: int) -> list[int]:
 
         # Include ``_distance`` in the projection to opt in to LanceDB's
         # upcoming default behaviour. Without it, lance logs a per-query

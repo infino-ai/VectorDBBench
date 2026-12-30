@@ -6,6 +6,8 @@ a multi-fragment insert commits a prefix and then fails.
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pytest
@@ -241,3 +243,45 @@ def test_streaming_runner_does_not_retry_lancedb_partial_insert(tmp_path, monkey
 
         assert calls["n"] == 2
         assert sorted(db.table.to_pandas()["id"].tolist()) == [0, 1]
+
+
+def test_threaded_mode_is_off_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("LANCEDB_THREADED", raising=False)
+    db = _make_client(tmp_path, batch_size=100, monkeypatch=monkeypatch)
+    assert db.in_process_concurrency is False
+    with db.init():
+        assert db._pool is None
+
+
+def test_threaded_mode_serves_every_client_from_a_bounded_pool(tmp_path, monkeypatch):
+    """LANCEDB_THREADED=1 selects the threaded ladder and routes each search
+    through a pool of LANCEDB_THREADED_WORKERS threads over one shared table.
+    """
+    monkeypatch.setenv("LANCEDB_THREADED", "1")
+    monkeypatch.setenv("LANCEDB_THREADED_WORKERS", "4")
+    db = _make_client(tmp_path, batch_size=100, monkeypatch=monkeypatch)
+    assert db.in_process_concurrency is True
+    assert db.search_workers == 4
+
+    embeddings = [[float(i), 1.0] for i in range(20)]
+    with db.init():
+        inserted, err = db.insert_embeddings(embeddings, list(range(20)))
+        assert (inserted, err) == (20, None)
+        expected = db._search([3.0, 1.0], 5)
+
+        served_by = set()
+        real_search = db._search
+
+        def recording_search(query, k):
+            served_by.add(threading.current_thread().name)
+            return real_search(query, k)
+
+        db._search = recording_search
+        with ThreadPoolExecutor(max_workers=16) as clients:
+            got = list(clients.map(lambda _: db.search_embedding([3.0, 1.0], k=5), range(64)))
+
+    assert all(ids == expected for ids in got)
+    assert served_by
+    assert all(name.startswith("lancedb-search") for name in served_by)
+    assert len(served_by) <= 4
+    assert db._pool is None
